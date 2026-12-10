@@ -112,6 +112,7 @@ final class Monitor: ObservableObject {
     @Published var showGPUTemp: Bool { didSet { UserDefaults.standard.set(showGPUTemp, forKey: "showGPUTemp") } }
     @Published var showFan: Bool { didSet { UserDefaults.standard.set(showFan, forKey: "showFan") } }
     @Published var showDisk: Bool { didSet { UserDefaults.standard.set(showDisk, forKey: "showDisk") } }
+    @Published var showRAM: Bool { didSet { UserDefaults.standard.set(showRAM, forKey: "showRAM") } }
     @Published var showPower: Bool { didSet { UserDefaults.standard.set(showPower, forKey: "showPower") } }
 
     /// Settings. Temperatures are read and stored in °C; only what is shown changes.
@@ -149,6 +150,7 @@ final class Monitor: ObservableObject {
         var cells: [MenuCell] = []
         if showCPU { cells.append(MenuCell(label: "CPU", value: num(cpu) + "%", sample: "100%")) }
         if showGPU { cells.append(MenuCell(label: "GPU", value: num(gpu) + "%", sample: "100%")) }
+        if showRAM { cells.append(MenuCell(label: "RAM", value: num(memTotal > 0 ? Double(memUsed) / Double(memTotal) * 100 : nil) + "%", sample: "100%")) }
         if showCPUTemp { cells.append(MenuCell(label: "CPU°", value: num(cpuTemp.map(degrees)) + "°", sample: "212°")) }
         if showGPUTemp { cells.append(MenuCell(label: "GPU°", value: num(gpuTemp.map(degrees)) + "°", sample: "212°")) }
         if showFan { cells.append(MenuCell(label: "FAN", value: num(fans.first?.rpm), sample: "9999")) }
@@ -170,6 +172,7 @@ final class Monitor: ObservableObject {
         showFan = flag("showFan", true)
         showDisk = flag("showDisk", false)
         showPower = flag("showPower", false)
+        showRAM = flag("showRAM", false)
         useFahrenheit = flag("useFahrenheit", false)
         let saved = d.double(forKey: "refreshSeconds")
         refreshSeconds = Self.refreshChoices.contains(saved) ? saved : 1
