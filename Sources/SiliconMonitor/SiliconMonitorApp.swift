@@ -185,22 +185,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var lastTitle: String?
+    private var lastLimited = false
 
     func updateStatusItem() {
         guard let b = statusItem?.button else { return }
         // Orange while macOS is limiting performance, so throttling shows without opening the card.
-        let tint: NSColor? = monitor.throttle.limited ? .systemOrange : nil
-        if b.contentTintColor != tint { b.contentTintColor = tint }
+        let limited = monitor.throttle.limited
         let title = monitor.menuTitle
-        guard title != lastTitle else { return }
+        guard title != lastTitle || limited != lastLimited else { return }
         lastTitle = title
+        lastLimited = limited
+        let readout: NSImage?
         if title.isEmpty {
-            let img = NSImage(systemSymbolName: "cpu", accessibilityDescription: "SiliconMonitor")
-            img?.isTemplate = true
-            b.image = img
+            readout = NSImage(systemSymbolName: "cpu", accessibilityDescription: "SiliconMonitor")
+            readout?.isTemplate = true
         } else {
-            b.image = menuBarImage(monitor.menuCells)
+            readout = menuBarImage(monitor.menuCells)
         }
+        b.image = limited ? readout.map { coloured($0, .systemOrange) } : readout
     }
 
     @objc func clicked(_ sender: Any?) {
@@ -258,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screen = (NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         CardStyle.maxHeight = max(anchor.minY - CardStyle.gap - screen.minY - 8, 300)   // the card scrolls beyond this
+        monitor.menuBarOptionsOpen = false   // Options starts folded each time the card opens
         monitor.refresh()
         logo.refresh()
         tools.refresh()
@@ -292,6 +295,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         }
     }
+}
+
+/// A copy of a template image painted in one colour. The menu bar can draw a tinted template image black, so the
+/// colour goes into the pixels and the copy is not a template.
+func coloured(_ image: NSImage, _ colour: NSColor) -> NSImage {
+    let copy = NSImage(size: image.size, flipped: false) { rect in
+        image.draw(in: rect)
+        colour.set()
+        rect.fill(using: .sourceAtop)
+        return true
+    }
+    copy.isTemplate = false
+    copy.accessibilityDescription = image.accessibilityDescription
+    return copy
 }
 
 /// Draws the readout as compact stacked cells (a tiny label over the value) in one template image, so it follows the
@@ -409,7 +426,6 @@ struct ContentView: View {
     @EnvironmentObject var u: UpdateChecker
     @EnvironmentObject var th: ThrottleMonitor
     let onQuit: () -> Void
-    @AppStorage("menuBarOptionsOpen") private var menuBarOpen = false
 
     private let five = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)   // menu bar toggles are slim pills, three per row
     private let four = Array(repeating: GridItem(.flexible(), spacing: 6), count: 4)
@@ -490,7 +506,7 @@ struct ContentView: View {
             }
             .animation(anim, value: [logoExtrasShown, c.permissionMessage != nil, p.lastError != nil])
 
-            if menuBarOpen {
+            if m.menuBarOptionsOpen {
             section("Menu bar") {
                 LazyVGrid(columns: four, spacing: 6) {
                     Tile(icon: "cpu", title: "CPU", subtitle: "", isOn: m.showCPU, inline: true) { m.showCPU.toggle() }
@@ -509,11 +525,11 @@ struct ContentView: View {
 
             // Footer: the set-once menu bar choices fold away; Quit is a quiet capsule, not a full-width button.
             HStack {
-                Button(action: { menuBarOpen.toggle() }) {
+                Button(action: { m.menuBarOptionsOpen.toggle() }) {
                     HStack(spacing: 4) {
                         Text("OPTIONS").font(.system(size: 10.5, weight: .semibold)).tracking(0.4)
                         Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                            .rotationEffect(.degrees(menuBarOpen ? 180 : 0))
+                            .rotationEffect(.degrees(m.menuBarOptionsOpen ? 180 : 0))
                     }
                     .foregroundStyle(.secondary)
                     .contentShape(Rectangle())
@@ -532,7 +548,7 @@ struct ContentView: View {
                 .help("Quit SiliconMonitor (⌘Q)")
             }
         }
-        .animation(anim, value: menuBarOpen) // on the whole stack, so the section fades in while the card grows
+        .animation(anim, value: m.menuBarOptionsOpen) // on the whole stack, so the section fades in while the card grows
         .padding(14)
         .frame(width: CardStyle.width)
     }
@@ -602,10 +618,9 @@ struct ContentView: View {
                 HStack(spacing: 4) {
                     Text("Clocks").font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 0)
-                    if th.limited {
-                        Text("Limited").font(.callout).foregroundStyle(.orange).lineLimit(1)
-                    } else if let c = th.topTierClock {
+                    if let c = th.topTierClock {   // orange while limited, and the speed stays readable
                         Text(String(format: "%.1f GHz", c.mhz / 1000)).monospacedDigit().lineLimit(1)
+                            .foregroundStyle(th.limited ? Color.orange : Color.primary)
                     }
                 }
                 HistoryGraph(values: th.clockHistory, capacity: Monitor.maxHistory, lastSample: m.lastSample,

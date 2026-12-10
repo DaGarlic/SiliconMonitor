@@ -75,10 +75,8 @@ final class Monitor: ObservableObject {
     private var lastBatteryCheck = Date.distantPast
 
     let throttle = ThrottleMonitor()
-    /// The "Menu bar options" tiles at the bottom of the card are folded away until opened.
-    @Published var menuBarOptionsOpen = UserDefaults.standard.bool(forKey: "menuBarOptionsOpen") {
-        didSet { UserDefaults.standard.set(menuBarOptionsOpen, forKey: "menuBarOptionsOpen") }
-    }
+    /// Whether the card's Options section is unfolded. Not saved: it starts folded each time the card opens.
+    @Published var menuBarOptionsOpen = false
     private var timer: Timer?
     @Published var coreLoads: [Double] = []
     // Rolling 1-minute history, one sample per refresh tick (every `sampleInterval` seconds).

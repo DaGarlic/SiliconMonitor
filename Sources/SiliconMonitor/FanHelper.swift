@@ -11,16 +11,18 @@ import CSMC
 //   LID <0|1>    pmset disablesleep 0/1 (stay awake with the lid closed); reverted when that client goes away,
 //                or after 6 s above 95 C (the client is told with "LIDOFF thermal")
 //   PING         heartbeat
+// When the chip is hot it also sends "BOOST thermal <temp> <sensor>", and "COOLED" when the boost ends.
 // It greets each client with "HELLO <version>" so the app can tell when the installed copy is out of date.
 //
 // Each client is served on its own thread; shared state and every SMC / pmset call go through `helperLock`.
 // The silence timeout uses the uptime clock, which stands still while the Mac sleeps, so a sleep/wake cycle
 // doesn't look like a dead client.
 // Safety: the fans go back to automatic whenever the client that set them disconnects, goes silent for 10 s, the
-// process is stopped, or the chip reaches 95 C (manual control is then refused until it cools to 85 C).
+// process is stopped. If the chip reaches 95 C in manual mode, the fans run at full speed until it has stayed below
+// 85 C for a while, then return to the speed the client asked for (see ThermalBoost).
 
 /// Bump when the protocol changes; the app reinstalls the helper if the versions differ.
-let fanHelperVersion = 5
+let fanHelperVersion = 6
 
 private let helperLock = NSRecursiveLock()
 @discardableResult private func locked<T>(_ body: () -> T) -> T { helperLock.lock(); defer { helperLock.unlock() }; return body() }
@@ -30,9 +32,24 @@ private func uptimeSeconds() -> Double { Double(clock_gettime_nsec_np(CLOCK_UPTI
 private let lidMarker = "/var/db/local.siliconmonitor.lid-held"
 
 nonisolated(unsafe) private var helperSocketPath = ""
-nonisolated(unsafe) private var thermalBlocked = false   // set after a thermal revert; cleared once cooled
 
 nonisolated(unsafe) private var lidHeld = 0   // clients currently holding "stay awake with the lid closed"
+
+/// Decides when manual fans are overridden with full speed. It starts after 3 hot samples in a row (one stray SMC
+/// reading must not count) and ends once the chip has stayed cool for `holdSeconds`, so the fans don't surge up and down.
+struct ThermalBoost {
+    static let tooHot = 95.0, cooledTo = 85.0, holdSeconds = 30.0
+    private(set) var active = false
+    private var coolSince: Double?
+
+    mutating func update(temperature: Double, hotReadings: Int, now: Double) {
+        if hotReadings >= 3 { active = true }
+        guard active, temperature < Self.cooledTo else { coolSince = nil; return }
+        let since = coolSince ?? now
+        coolSince = since
+        if now - since >= Self.holdSeconds { active = false; coolSince = nil }
+    }
+}
 
 private func setLidSleepDisabled(_ on: Bool) {
     locked {
@@ -93,8 +110,9 @@ private func serve(client: Int32, tempKeys: [String]) {
     func reply(_ s: String) { let d = Array((s + "\n").utf8); _ = write(client, d, d.count) }
     reply("HELLO \(fanHelperVersion)")
 
-    let tooHot = 95.0, cooledTo = 85.0
-    var hotReadings = 0   // consecutive hot samples; one stray SMC reading must not cancel manual fans
+    var hotReadings = 0   // consecutive hot samples
+    var boost = ThermalBoost()
+    var requested = 0.0   // the fan percentage the client last asked for
     var manualOn = false
     var lidOn = false
     var lastBeat = uptimeSeconds()
@@ -105,11 +123,11 @@ private func serve(client: Int32, tempKeys: [String]) {
         let parts = line.split(separator: " ")
         switch parts.first {
         case "SET":
-            guard !locked({ thermalBlocked }) else { reply("AUTO thermal"); return }
-            locked { applyFanPercent(Double(parts.dropFirst().first ?? "") ?? 0) }
+            requested = Double(parts.dropFirst().first ?? "") ?? 0
+            locked { applyFanPercent(boost.active ? 100 : requested) }
             manualOn = true
         case "AUTO":
-            locked { restoreAutomaticFans() }; manualOn = false
+            locked { restoreAutomaticFans() }; manualOn = false; boost = ThermalBoost()
         case "LID":
             let want = parts.dropFirst().first == "1"
             locked {
@@ -137,13 +155,14 @@ private func serve(client: Int32, tempKeys: [String]) {
         if uptimeSeconds() - lastBeat > 10 { break }             // app went silent
 
         let t = hottestTemperature(keys: tempKeys)
-        hotReadings = t.value >= tooHot ? hotReadings + 1 : 0
-        if manualOn && hotReadings >= 3 {   // about 6 s sustained
-            locked { restoreAutomaticFans(); thermalBlocked = true }
-            manualOn = false
-            reply("AUTO thermal \(Int(t.value)) \(t.name)")
-        } else if t.value < cooledTo {
-            locked { thermalBlocked = false }
+        hotReadings = t.value >= ThermalBoost.tooHot ? hotReadings + 1 : 0
+        if manualOn {
+            let was = boost.active
+            boost.update(temperature: t.value, hotReadings: hotReadings, now: uptimeSeconds())
+            if boost.active != was {
+                locked { applyFanPercent(boost.active ? 100 : requested) }
+                reply(boost.active ? "BOOST thermal \(Int(t.value)) \(t.name)" : "COOLED")
+            }
         }
         if lidOn && hotReadings >= 3 {   // too hot to stay awake with the lid closed (it may be in a bag): let it sleep
             lidOn = false

@@ -85,6 +85,7 @@ final class FanController: ObservableObject {
         if fd >= 0 { send("AUTO") }
         closeConnection()
         manual = false
+        message = nil
     }
 
     /// Called when the app quits.
@@ -129,13 +130,14 @@ final class FanController: ObservableObject {
         let n = read(fd, &buf, buf.count)
         if n <= 0 { helperGone(); return }
         let text = String(decoding: buf.prefix(n), as: UTF8.self)
-        if text.split(separator: "\n").contains(where: { $0.hasPrefix("AUTO") }) {
-            let hot = text.contains("thermal")
-            closeConnection()
-            manual = false
-            let detail = text.split(separator: "\n").first(where: { $0.contains("thermal") })
-                .map { $0.split(separator: " ").dropFirst(2).joined(separator: " ") } ?? ""
-            message = hot ? "The Mac got hot (\(detail)), so the fans went back to automatic." : "Fans are back on automatic."
+        // The helper overrides the chosen speed while the Mac is hot; manual mode stays on.
+        for line in text.split(separator: "\n") {
+            if line.hasPrefix("BOOST") {
+                let detail = line.split(separator: " ").dropFirst(2).joined(separator: " ")
+                message = "The Mac got hot (\(detail)), so the fans are at full speed until it cools. Your setting then comes back."
+            } else if line == "COOLED" {
+                message = nil
+            }
         }
     }
 

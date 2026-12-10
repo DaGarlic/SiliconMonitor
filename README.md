@@ -145,8 +145,10 @@ The helper puts the fans back on automatic whenever:
 
 - you switch back to Auto, quit the app, or the app crashes (the connection closes),
 - the app stops sending its heartbeat for 10 seconds,
-- the helper process is stopped, or
-- the chip reaches **95 °C** while in manual mode (it then refuses manual control until it cools to 85 °C).
+- the helper process is stopped.
+
+If the chip reaches **95 °C** while in manual mode, the helper runs the fans at full speed. Your setting comes back once
+the chip has stayed below 85 °C for 30 seconds.
 
 The slowest manual speed is each fan's own minimum (2000 rpm on the tested machine). Manual mode can't turn the fans
 off, but a low manual speed under heavy load means they won't ramp up by themselves, so don't leave it there.
