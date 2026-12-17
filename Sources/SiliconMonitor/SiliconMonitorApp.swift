@@ -126,6 +126,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let b = statusItem.button {
             b.target = self
             b.action = #selector(clicked(_:))
+            appearanceObserver = b.observe(\.effectiveAppearance) { [weak self] _, _ in
+                Task { @MainActor in self?.updateStatusItem() }
+            }
         }
 
         cardContent = AnyView(ContentView(onQuit: { [weak self] in self?.quit() })
@@ -147,8 +150,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // menu bar image is only redrawn when its text actually changed.
         monitor.onRefresh = { [weak self] in self?.updateStatusItem(); self?.fitCard() }
         // Setting toggles change the text immediately, between refreshes.
-        monitor.$showCPU.merge(with: monitor.$showGPU, monitor.$showCPUTemp, monitor.$showGPUTemp, monitor.$showFan, monitor.$showDisk, monitor.$showPower, monitor.$showRAM)
-            .dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.updateStatusItem() }.store(in: &cancellables)
+        let toggles = [monitor.$showCPU, monitor.$showGPU, monitor.$showCPUTemp, monitor.$showGPUTemp, monitor.$showFan, monitor.$showDisk,
+                       monitor.$showPower, monitor.$showRAM, monitor.$menuColours, monitor.$menuGraphs, monitor.$menuCompact].map { $0.eraseToAnyPublisher() }
+        Publishers.MergeMany(toggles)
+            .dropFirst(toggles.count).receive(on: RunLoop.main).sink { [weak self] _ in self?.updateStatusItem() }.store(in: &cancellables)
         monitor.$useFahrenheit.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.updateStatusItem() }.store(in: &cancellables)
         for o in [cleaning.objectWillChange, power.objectWillChange, fanControl.objectWillChange, logo.objectWillChange, tools.objectWillChange] {
             o.receive(on: RunLoop.main).sink { [weak self] _ in
@@ -184,25 +189,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var lastTitle: String?
+    private var lastCells: [Monitor.MenuCell]?
     private var lastLimited = false
+    private var lastDark = false
+    private var spinAngle: CGFloat = 0
+    private var spinTimer: Timer?
+    private var appearanceObserver: NSKeyValueObservation?
+
+    /// Whether the menu bar itself is dark (it can differ from the system setting, e.g. over a dark wallpaper).
+    private var menuBarIsDark: Bool {
+        statusItem?.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
 
     func updateStatusItem() {
-        guard let b = statusItem?.button else { return }
-        // Orange while macOS is limiting performance, so throttling shows without opening the card.
+        guard statusItem?.button != nil else { return }
+        let cells = monitor.menuCells
         let limited = monitor.throttle.limited
-        let title = monitor.menuTitle
-        guard title != lastTitle || limited != lastLimited else { return }
-        lastTitle = title
-        lastLimited = limited
-        let readout: NSImage?
-        if title.isEmpty {
-            readout = NSImage(systemSymbolName: "cpu", accessibilityDescription: "SiliconMonitor")
-            readout?.isTemplate = true
-        } else {
-            readout = menuBarImage(monitor.menuCells)
+        let dark = menuBarIsDark
+        setSpinning(cells.contains { ($0.spinRPS ?? 0) > 0 } && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        guard cells != lastCells || limited != lastLimited || dark != lastDark else { return }
+        lastCells = cells; lastLimited = limited; lastDark = dark
+        render()
+    }
+
+    private func render() {
+        guard let b = statusItem?.button, let cells = lastCells else { return }
+        if cells.isEmpty {
+            let symbol = NSImage(systemSymbolName: "cpu", accessibilityDescription: "SiliconMonitor")
+            symbol?.isTemplate = true
+            // Orange while macOS is limiting performance. The colour is painted into the image: a tinted template can draw black.
+            b.image = lastLimited ? symbol.map { coloured($0, .systemOrange) } : symbol
+            return
         }
-        b.image = limited ? readout.map { coloured($0, .systemOrange) } : readout
+        let coloured = lastLimited || cells.contains { $0.tint != nil }
+        let base: NSColor? = !coloured ? nil : lastLimited ? .systemOrange : (lastDark ? .white : .black)
+        b.image = menuBarImage(cells, angle: spinAngle, base: base, dark: lastDark)
+    }
+
+    /// The fan glyph turns at 15 frames a second, only while a fan is spinning and Reduce Motion is off.
+    private func setSpinning(_ on: Bool) {
+        if on, spinTimer == nil {
+            spinTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.spinTick() }
+            }
+        } else if !on, let t = spinTimer {
+            t.invalidate(); spinTimer = nil
+        }
+    }
+
+    private func spinTick() {
+        guard let rps = lastCells?.compactMap(\.spinRPS).first, rps > 0 else { return }
+        spinAngle = (spinAngle + CGFloat(2 * Double.pi * rps / 15)).truncatingRemainder(dividingBy: 2 * .pi)
+        render()
     }
 
     @objc func clicked(_ sender: Any?) {
@@ -309,34 +347,6 @@ func coloured(_ image: NSImage, _ colour: NSColor) -> NSImage {
     copy.isTemplate = false
     copy.accessibilityDescription = image.accessibilityDescription
     return copy
-}
-
-/// Draws the readout as compact stacked cells (a tiny label over the value) in one template image, so it follows the
-/// menu bar's light/dark colouring. Each cell has a fixed width, so the text never shifts as the numbers change.
-func menuBarImage(_ cells: [Monitor.MenuCell]) -> NSImage {
-    let labelFont = NSFont.systemFont(ofSize: 6.5, weight: .semibold)
-    let valueFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
-    let labelAttrs: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: NSColor.black.withAlphaComponent(0.6),
-                                                     .kern: 0.3]
-    let valueAttrs: [NSAttributedString.Key: Any] = [.font: valueFont, .foregroundColor: NSColor.black]
-    let gap: CGFloat = 7
-    let widths = cells.map { max(NSAttributedString(string: $0.sample, attributes: valueAttrs).size().width,
-                                 NSAttributedString(string: $0.label, attributes: labelAttrs).size().width).rounded(.up) }
-    let total = widths.reduce(0, +) + gap * CGFloat(max(cells.count - 1, 0))
-    let size = NSSize(width: max(total, 1), height: 22)
-    let img = NSImage(size: size, flipped: false) { rect in
-        var x: CGFloat = 0
-        for (cell, w) in zip(cells, widths) {
-            let l = NSAttributedString(string: cell.label, attributes: labelAttrs)
-            let v = NSAttributedString(string: cell.value, attributes: valueAttrs)
-            l.draw(at: NSPoint(x: x + (w - l.size().width) / 2, y: rect.height - l.size().height - 1.5))
-            v.draw(at: NSPoint(x: x + (w - v.size().width) / 2, y: 1))   // right-aligned digits would jitter; centre instead
-            x += w + gap
-        }
-        return true
-    }
-    img.isTemplate = true
-    return img
 }
 
 // MARK: - Card content
@@ -489,16 +499,16 @@ struct ContentView: View {
                         }
                         .help("Dark or light appearance for the whole Mac")
                     }
+                    Tile(icon: t.menuBar == .show ? "menubar.rectangle" : "menubar.arrow.up.rectangle", title: "Menu bar", subtitle: t.menuBar.title, isOn: t.menuBar != .show) {
+                        t.setMenuBar(t.menuBar.next)
+                    }
+                    .help("The Mac's menu bar. Tap to cycle: Show (never hidden), Auto (hidden only in full screen), Hide (slides away until the pointer reaches the top).")
                     if t.keyLightAvailable {
                         Tile(icon: "light.max", title: "Key light", subtitle: t.keyLight.title, isOn: t.keyLight != .off) {
                             t.setKeyLight(t.keyLight.next)
                         }
                         .help("Keyboard backlight. Tap to cycle: Auto (ambient sensor), On (fixed level), Off.")
                     }
-                    Tile(icon: "eye.slash", title: "Icons", subtitle: t.iconsHidden ? "Hidden" : "Shown", isOn: t.iconsHidden) {
-                        t.setIconsHidden(!t.iconsHidden)
-                    }
-                    .help("Hide the icons on the desktop (restarts Finder)")
                 }
                 if logoExtrasShown { logoExtras.transition(appear) }
                 if let msg = c.permissionMessage { note(msg, .orange).transition(appear) }
@@ -506,25 +516,7 @@ struct ContentView: View {
             }
             .animation(anim, value: [logoExtrasShown, c.permissionMessage != nil, p.lastError != nil])
 
-            if m.menuBarOptionsOpen {
-            section("Menu bar") {
-                LazyVGrid(columns: four, spacing: 6) {
-                    Tile(icon: "cpu", title: "CPU", subtitle: "", isOn: m.showCPU, inline: true) { m.showCPU.toggle() }
-                    Tile(icon: "square.stack.3d.up", title: "GPU", subtitle: "", isOn: m.showGPU, inline: true) { m.showGPU.toggle() }
-                    Tile(icon: "fan", title: "Fan", subtitle: "", isOn: m.showFan, inline: true) { m.showFan.toggle() }
-                    Tile(icon: "memorychip", title: "RAM", subtitle: "", isOn: m.showRAM, inline: true) { m.showRAM.toggle() }
-                    Tile(icon: "thermometer.medium", title: "CPU°", subtitle: "", isOn: m.showCPUTemp, inline: true) { m.showCPUTemp.toggle() }
-                    Tile(icon: "thermometer.high", title: "GPU°", subtitle: "", isOn: m.showGPUTemp, inline: true) { m.showGPUTemp.toggle() }
-                    Tile(icon: "internaldrive", title: "Disk", subtitle: "", isOn: m.showDisk, inline: true) { m.showDisk.toggle() }
-                    Tile(icon: "bolt", title: "Power", subtitle: "", isOn: m.showPower, inline: true) { m.showPower.toggle() }
-                }
-            }
-            .transition(appear)
-            section("General") { GeneralOptions() }
-                .transition(appear)
-            }
-
-            // Footer: the set-once menu bar choices fold away; Quit is a quiet capsule, not a full-width button.
+            // Footer: the set-once menu bar choices fold away below it; Quit is a quiet capsule, not a full-width button.
             HStack {
                 Button(action: { m.menuBarOptionsOpen.toggle() }) {
                     HStack(spacing: 4) {
@@ -547,6 +539,25 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut("q")
                 .help("Quit SiliconMonitor (⌘Q)")
+            }
+
+            // Below the footer, not above it, so the Options toggle stays where it is when it opens and the card grows downward.
+            if m.menuBarOptionsOpen {
+            section("Menu bar") {
+                LazyVGrid(columns: four, spacing: 6) {
+                    Tile(icon: "cpu", title: "CPU", subtitle: "", isOn: m.showCPU, inline: true) { m.showCPU.toggle() }
+                    Tile(icon: "square.stack.3d.up", title: "GPU", subtitle: "", isOn: m.showGPU, inline: true) { m.showGPU.toggle() }
+                    Tile(icon: "fan", title: "Fan", subtitle: "", isOn: m.showFan, inline: true) { m.showFan.toggle() }
+                    Tile(icon: "memorychip", title: "RAM", subtitle: "", isOn: m.showRAM, inline: true) { m.showRAM.toggle() }
+                    Tile(icon: "thermometer.medium", title: "CPU°", subtitle: "", isOn: m.showCPUTemp, inline: true) { m.showCPUTemp.toggle() }
+                    Tile(icon: "thermometer.high", title: "GPU°", subtitle: "", isOn: m.showGPUTemp, inline: true) { m.showGPUTemp.toggle() }
+                    Tile(icon: "internaldrive", title: "Disk", subtitle: "", isOn: m.showDisk, inline: true) { m.showDisk.toggle() }
+                    Tile(icon: "bolt", title: "Power", subtitle: "", isOn: m.showPower, inline: true) { m.showPower.toggle() }
+                }
+            }
+            .transition(appear)
+            section("General") { GeneralOptions() }
+                .transition(appear)
             }
         }
         .animation(anim, value: m.menuBarOptionsOpen) // on the whole stack, so the section fades in while the card grows
@@ -964,6 +975,18 @@ struct GeneralOptions: View {
                 Picker("", selection: $m.useFahrenheit) { Text("°C").tag(false); Text("°F").tag(true) }
                     .pickerStyle(.segmented).labelsHidden().frame(width: 110)
             }
+            row("Colour warnings") {
+                Toggle("", isOn: $m.menuColours).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
+            .help("Menu bar values turn yellow or red for high temperatures, memory pressure and a nearly full disk")
+            row("Icons and bars") {
+                Toggle("", isOn: $m.menuCompact).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
+            .help("Small icons instead of text labels, and a thin bar under CPU, GPU and RAM instead of a % sign. Turns off menu bar graphs")
+            row("Menu bar graphs") {
+                Toggle("", isOn: $m.menuGraphs).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
+            .help("Show CPU, GPU and power as tiny graphs of the last minute. Turns off icons and bars")
             row("Refresh every") {
                 Picker("", selection: $m.refreshSeconds) {
                     ForEach(Monitor.refreshChoices, id: \.self) { Text("\(Int($0)) s").tag($0) }

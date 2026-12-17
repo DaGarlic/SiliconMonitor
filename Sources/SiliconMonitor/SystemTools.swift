@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
 
-// Small system toggles for the Tools grid: dark mode, keyboard backlight, desktop icons.
+// Small system toggles for the Tools grid: dark mode, keyboard backlight and menu bar hiding.
 
 // MARK: - Keyboard backlight (private CoreBrightness)
 
@@ -64,15 +64,51 @@ enum KeyLightMode: String {
     var next: KeyLightMode { switch self { case .auto: return .on; case .on: return .off; case .off: return .auto } }
 }
 
+/// The Mac's own "Automatically hide and show the menu bar" setting. macOS can't hide it for good, so Hide is
+/// "auto-hide everywhere" (it slides down when the pointer reaches the top edge).
+enum MenuBarMode: String {
+    case show   // never hidden
+    case auto   // the macOS default: hidden only in full screen
+    case hide   // auto-hidden on the desktop and in full screen
+
+    var title: String { switch self { case .show: return "Show"; case .auto: return "Auto"; case .hide: return "Hide" } }
+    var next: MenuBarMode { switch self { case .show: return .auto; case .auto: return .hide; case .hide: return .show } }
+
+    private static let hideKey = "_HIHideMenuBar" as CFString                   // hide on the desktop
+    private static let fullScreenKey = "AppleMenuBarVisibleInFullscreen" as CFString   // keep it in full screen
+
+    private static func flag(_ key: CFString) -> Bool {
+        (CFPreferencesCopyValue(key, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Bool) ?? false
+    }
+
+    /// What the system is set to now. "On Desktop Only" (a fourth setting, made in System Settings) reads as Hide.
+    static var current: MenuBarMode {
+        if flag(hideKey) { return .hide }
+        return flag(fullScreenKey) ? .show : .auto
+    }
+
+    func apply() {
+        let hide = self == .hide, visibleInFullScreen = self == .show
+        for (key, value) in [(Self.hideKey, hide), (Self.fullScreenKey, visibleInFullScreen)] {
+            CFPreferencesSetValue(key, value as CFBoolean, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        // The same notifications System Settings sends so the change shows at once.
+        let center = DistributedNotificationCenter.default()
+        center.postNotificationName(NSNotification.Name("AppleInterfaceMenuBarHidingChangedNotification"), object: nil, userInfo: nil, deliverImmediately: true)
+        center.postNotificationName(NSNotification.Name("AppleInterfaceFullScreenMenuBarVisibilityChangedNotification"), object: nil, userInfo: nil, deliverImmediately: true)
+    }
+}
+
 @MainActor
 final class SystemToggles: ObservableObject {
     private typealias GetTheme = @convention(c) () -> Bool
     private typealias SetTheme = @convention(c) (Bool) -> Void
 
     @Published private(set) var isDark = false
-    @Published private(set) var iconsHidden = false
     @Published private(set) var keyLightAvailable = false
     @Published private(set) var keyLight = KeyLightMode.auto
+    @Published private(set) var menuBar = MenuBarMode.current
 
     private let getTheme: GetTheme?
     private let setTheme: SetTheme?
@@ -92,8 +128,13 @@ final class SystemToggles: ObservableObject {
     /// Re-reads every state (any of them can be changed outside the app).
     func refresh() {
         if let getTheme { isDark = getTheme() }
-        iconsHidden = !((CFPreferencesCopyAppValue("CreateDesktop" as CFString, "com.apple.finder" as CFString) as? Bool) ?? true)
         if let keyboard { keyLight = currentKeyLight(keyboard) }
+        menuBar = MenuBarMode.current
+    }
+
+    func setMenuBar(_ mode: MenuBarMode) {
+        mode.apply()
+        menuBar = MenuBarMode.current
     }
 
     // MARK: Dark mode
@@ -133,34 +174,11 @@ final class SystemToggles: ObservableObject {
         keyLight = currentKeyLight(keyboard)
     }
 
-    // MARK: Desktop icons
-
-    func setIconsHidden(_ hidden: Bool) {
-        // Restarting Finder interrupts anything it is copying, so ask first.
-        let alert = NSAlert()
-        alert.messageText = hidden ? "Hide desktop icons?" : "Show desktop icons?"
-        alert.informativeText = "Finder restarts to apply this, which stops any file copy it is running. Its windows reopen afterwards."
-        alert.addButton(withTitle: hidden ? "Hide Icons" : "Show Icons")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        CFPreferencesSetAppValue("CreateDesktop" as CFString, NSNumber(value: !hidden), "com.apple.finder" as CFString)
-        CFPreferencesAppSynchronize("com.apple.finder" as CFString)
-        iconsHidden = hidden
-        // Finder reads this at launch, so restart it (its windows reopen on their own).
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-        p.arguments = ["Finder"]
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        try? p.run()
-    }
-
     // MARK: Debug
 
     /// `SiliconMonitor --tools-selftest`: exercises dark mode and the keyboard backlight and prints what it reads back.
     func selfTest() {
-        print("dark mode available:", darkModeAvailable, " now dark:", isDark, " keyboard light available:", keyLightAvailable,
-              " icons hidden:", iconsHidden)
+        print("dark mode available:", darkModeAvailable, " now dark:", isDark, " keyboard light available:", keyLightAvailable)
         if darkModeAvailable {
             let before = isDark
             setDark(!before); Thread.sleep(forTimeInterval: 2)
@@ -168,6 +186,12 @@ final class SystemToggles: ObservableObject {
             setDark(before); Thread.sleep(forTimeInterval: 1)
             print("dark mode restored:", isDark)
         }
+        let startBar = menuBar
+        for mode in [MenuBarMode.hide, .show, .auto] {
+            setMenuBar(mode); Thread.sleep(forTimeInterval: 2)
+            print("menu bar set \(mode.title) -> reads \(menuBar.title)")
+        }
+        setMenuBar(startBar)
         if keyLightAvailable, let kb = keyboard {
             let start = keyLight
             func show(_ label: String) {

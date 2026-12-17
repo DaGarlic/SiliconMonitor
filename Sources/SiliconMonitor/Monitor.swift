@@ -112,6 +112,11 @@ final class Monitor: ObservableObject {
     @Published var showGPUTemp: Bool { didSet { UserDefaults.standard.set(showGPUTemp, forKey: "showGPUTemp") } }
     @Published var showFan: Bool { didSet { UserDefaults.standard.set(showFan, forKey: "showFan") } }
     @Published var showDisk: Bool { didSet { UserDefaults.standard.set(showDisk, forKey: "showDisk") } }
+    /// Warnings colour the menu bar values (temperatures, memory pressure, free disk), and graphs replace CPU, GPU and power numbers.
+    @Published var menuColours: Bool { didSet { UserDefaults.standard.set(menuColours, forKey: "menuColours") } }
+    /// Icons and graphs are exclusive: turning one on turns the other off (they look wrong mixed).
+    @Published var menuCompact: Bool { didSet { UserDefaults.standard.set(menuCompact, forKey: "menuCompact"); if menuCompact && menuGraphs { menuGraphs = false } } }
+    @Published var menuGraphs: Bool { didSet { UserDefaults.standard.set(menuGraphs, forKey: "menuGraphs"); if menuGraphs && menuCompact { menuCompact = false } } }
     @Published var showRAM: Bool { didSet { UserDefaults.standard.set(showRAM, forKey: "showRAM") } }
     @Published var showPower: Bool { didSet { UserDefaults.standard.set(showPower, forKey: "showPower") } }
 
@@ -141,22 +146,73 @@ final class Monitor: ObservableObject {
     /// so every cell keeps a fixed width and the menu bar never jitters.
     struct MenuCell: Equatable {
         let label: String
-        let value: String
-        let sample: String
+        var value: String
+        var sample: String
+        var icon: String? = nil        // an SF Symbol drawn in place of the label
+        var level: Double? = nil       // 0-100: a thin bar under the number
+        var tint: MenuTint? = nil
+        var history: [Double]? = nil   // 0-100, newest last: drawn as a tiny graph instead of the label alone
+        var capacity = 60              // how many samples fill the graph's width
+        var spinRPS: Double? = nil     // a fan glyph replaces the label; its turns per second (0: standing still)
     }
 
     var menuCells: [MenuCell] {
         func num(_ v: Double?) -> String { v.map { String(format: "%.0f", $0) } ?? "–" }
+        func tint(_ t: MenuTint?) -> MenuTint? { menuColours ? t : nil }
+        /// A cell that becomes a tiny graph when the option is on (and there is a minute of history to draw).
+        func cell(_ label: String, _ value: String, _ sample: String, history: [Double]) -> MenuCell {
+            var c = MenuCell(label: label, value: value, sample: sample)
+            if menuGraphs, history.count > 1 { c.history = history; c.capacity = Self.maxHistory }
+            return c
+        }
         var cells: [MenuCell] = []
-        if showCPU { cells.append(MenuCell(label: "CPU", value: num(cpu) + "%", sample: "100%")) }
-        if showGPU { cells.append(MenuCell(label: "GPU", value: num(gpu) + "%", sample: "100%")) }
-        if showRAM { cells.append(MenuCell(label: "RAM", value: num(memTotal > 0 ? Double(memUsed) / Double(memTotal) * 100 : nil) + "%", sample: "100%")) }
-        if showCPUTemp { cells.append(MenuCell(label: "CPU°", value: num(cpuTemp.map(degrees)) + "°", sample: "212°")) }
-        if showGPUTemp { cells.append(MenuCell(label: "GPU°", value: num(gpuTemp.map(degrees)) + "°", sample: "212°")) }
-        if showFan { cells.append(MenuCell(label: "FAN", value: num(fans.first?.rpm), sample: "9999")) }
-        if showDisk { cells.append(MenuCell(label: "DISK", value: num(Double(diskFree) / 1e9) + "G", sample: "999G")) }
-        if showPower { cells.append(MenuCell(label: "PWR", value: num(systemPower) + "W", sample: "100W")) }
-        return cells
+        if showCPU { cells.append(cell("CPU", num(cpu) + "%", "100%", history: cpuHistory)) }
+        if showGPU { cells.append(cell("GPU", num(gpu) + "%", "100%", history: gpuHistory)) }
+        if showRAM {
+            let used = memTotal > 0 ? Double(memUsed) / Double(memTotal) * 100 : nil
+            var c = MenuCell(label: "RAM", value: num(used) + "%", sample: "100%")
+            c.tint = tint(Self.tint(memoryPressure: memPressure))
+            cells.append(c)
+        }
+        if showCPUTemp {
+            var c = MenuCell(label: "CPU°", value: num(cpuTemp.map(degrees)) + "°", sample: "212°")
+            c.tint = tint(Self.tint(temperature: cpuTemp)); cells.append(c)
+        }
+        if showGPUTemp {
+            var c = MenuCell(label: "GPU°", value: num(gpuTemp.map(degrees)) + "°", sample: "212°")
+            c.tint = tint(Self.tint(temperature: gpuTemp)); cells.append(c)
+        }
+        if showFan {
+            var c = MenuCell(label: "FAN", value: num(fans.first?.rpm), sample: "9999")
+            if let f = fans.first { c.spinRPS = Self.spinRate(rpm: f.rpm, min: f.min, max: f.max) ?? 0 }   // 0: the icon stays, standing still
+            cells.append(c)
+        }
+        if showDisk {
+            let gb = Double(diskFree) / 1e9
+            var c = MenuCell(label: "DISK", value: num(gb) + "G", sample: "999G")
+            c.tint = tint(diskTotal > 0 ? Self.tint(freeDiskGB: gb) : nil); cells.append(c)
+        }
+        if showPower {
+            let top = max(powerHistory.max() ?? 0, 50)   // scale to the busiest moment, but never magnify idle noise
+            cells.append(cell("PWR", num(systemPower) + "W", "100W", history: powerHistory.map { $0 / top * 100 }))
+        }
+        return menuCompact ? cells.map(Self.compact) : cells
+    }
+
+    private static let menuIcons = ["CPU": "cpu", "GPU": "square.stack.3d.up", "RAM": "memorychip", "CPU°": "cpu",
+                                    "GPU°": "square.stack.3d.up", "DISK": "internaldrive", "PWR": "bolt.fill"]
+
+    /// Compact style: a small icon instead of the label, and for percentages a thin bar instead of the "%" sign.
+    static func compact(_ cell: MenuCell) -> MenuCell {
+        guard cell.history == nil, cell.spinRPS == nil, let icon = menuIcons[cell.label] else { return cell }
+        var c = cell
+        c.icon = icon
+        if cell.value.hasSuffix("%"), cell.sample.hasSuffix("%") {
+            c.value = String(cell.value.dropLast())
+            c.sample = String(cell.sample.dropLast())
+            c.level = Double(c.value)
+        }
+        return c
     }
 
     /// Plain-text form of the readout (used to notice when it changed).
@@ -173,9 +229,13 @@ final class Monitor: ObservableObject {
         showDisk = flag("showDisk", false)
         showPower = flag("showPower", false)
         showRAM = flag("showRAM", false)
+        menuColours = flag("menuColours", true)
+        menuGraphs = flag("menuGraphs", false)
+        menuCompact = flag("menuCompact", true)
         useFahrenheit = flag("useFahrenheit", false)
         let saved = d.double(forKey: "refreshSeconds")
         refreshSeconds = Self.refreshChoices.contains(saved) ? saved : 1
+        if menuCompact && menuGraphs { menuGraphs = false }   // both were saved on before they became exclusive: icons win
         smcAvailable = smc_open() == 0
         if smcAvailable { discoverKeys() }
         refresh()

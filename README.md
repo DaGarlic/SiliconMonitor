@@ -25,8 +25,8 @@ only the Command Line Tools.
 - **Throttle detector**: a Clocks graph beside the Power graph that follows the top core tier's clock speed and turns orange when macOS is limiting performance for heat or power (system thermal pressure and the GPU's thermal and power-limit counters). Click it for a history of when and why it happened
 - Network download and upload speed, and the power the whole Mac is drawing (watts)
 - RAM used and memory pressure (normal, warning, critical)
-- Choose what appears in the menu bar: CPU, GPU, RAM used (percent), fan speed, CPU temp, GPU temp, free disk space, power draw (fixed-width text, so it doesn't jitter)
-- **Options** (the footer of the card): launch at login, °C or °F, and how often the readings update (1, 2 or 5 seconds; the graphs always show the last minute)
+- Choose what appears in the menu bar: CPU, GPU, RAM used (percent), fan speed, CPU temp, GPU temp, free disk space, power draw (fixed-width text, so it doesn't jitter). Temperatures, memory pressure and a nearly full disk turn yellow or red when they need attention, the fan glyph spins at a speed that follows the real fan, and an option swaps CPU, GPU and power numbers for tiny graphs of the last minute
+- **Options** (the footer of the card): launch at login, °C or °F, colour warnings, icons and bars (or plain text labels) or menu bar graphs (one or the other), and how often the readings update (1, 2 or 5 seconds; the graphs always show the last minute)
 - Memory and storage say so in words when they need attention: memory pressure, a gigabyte or more of swap, and a nearly full disk
 
 **Fan control**
@@ -42,7 +42,7 @@ only the Command Line Tools.
   (MacBook Pro with a PROLED XDR display only; the tile doesn't appear on other Macs)
 - **Dark**: dark or light appearance
 - **Key light**: keyboard backlight, cycling Auto (ambient sensor), On (fixed level), Off
-- **Icons**: hide or show the desktop icons (restarts Finder)
+- **Menu bar**: the Mac's own menu bar hiding, cycling Show (never hidden), Auto (hidden only in full screen), Hide (slides away until the pointer reaches the top)
 
 ## Requirements
 
@@ -197,11 +197,12 @@ installed, `swift test` can't find the Testing macro plugin by itself; with Xcod
 |---|---|
 | `Sources/CSMC` | Tiny C wrapper around the AppleSMC user client (the struct layout has to match exactly) |
 | `Sources/SiliconMonitor/Monitor.swift` | CPU, GPU, temperature and fan readings, rolling history |
+| `Sources/SiliconMonitor/MenuBarStyle.swift` | Draws the menu bar readout: warning colours, tiny graphs, the spinning fan |
 | `Sources/SiliconMonitor/Card.swift` | The rounded, borderless menu bar card |
 | `Sources/SiliconMonitor/SiliconMonitorApp.swift` | App delegate, status item and all the views |
 | `Sources/SiliconMonitor/FanControl.swift`, `FanHelper.swift` | Fan control: app side and root helper |
 | `Sources/SiliconMonitor/LogoControl.swift` | Apple logo control |
-| `Sources/SiliconMonitor/SystemTools.swift` | Dark mode, keyboard backlight, desktop icons |
+| `Sources/SiliconMonitor/SystemTools.swift` | Dark mode, keyboard backlight |
 | `Sources/SiliconMonitor/Cleaning.swift`, `PowerMode.swift` | Keyboard and screen cleaning, keep-awake |
 | `Tests/SiliconMonitorTests` | Unit tests |
 | `bundle.sh` | Builds and signs `SiliconMonitor.app` |
